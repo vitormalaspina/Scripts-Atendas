@@ -1,0 +1,544 @@
+// ==UserScript==
+// @name         Yungas - Follow-up /oi + Etiquetas
+// @namespace    https://app.yungas.com.br/
+// @version      0.8.3
+// @description  Follow-up a cada 15 min (máx. 4) a partir da 2ª mensagem do atendente + etiquetas NOVO / EM ATENDIMENTO / INATIVIDADE n/4 / PAUSADO na lista + contador do prazo de 4h
+// @match        https://app.yungas.com.br/*
+// @grant        none
+// ==/UserScript==
+
+(function () {
+    'use strict';
+
+    const CONFIG = {
+        DRY_RUN: true,                    // true = só loga no console, não envia. false = envia de verdade
+        DEBUG: true,                      // mostra no Console por que cada ticket foi ignorado/iniciado
+        ETIQUETAS: true,                  // pinta as etiquetas da lista (NOVO / EM ATENDIMENTO / INATIVIDADE n/4 / PAUSADO)
+        ETIQUETAS_REPINTAR_MS: 2500,
+        PRAZO: true,                      // mostra o contador de prazo ao lado da etiqueta
+        PRAZO_HORAS: 4,                   // prazo de resolução, contado a partir da abertura do ticket
+        PRAZO_ALERTA_MIN: 60,             // fica amarelo quando faltar esse tempo (ou menos)
+        ETIQUETA_FONTE_PX: 12,            // tamanho da letra da etiqueta (aumente/diminua se precisar)
+        INTERVALO_MIN: 15,
+        MAX_MENSAGENS: 4,
+        MARGEM_PRIMEIRO_CONTATO_SEG: 60,  // msg sua até 60s após o 1º contato ainda conta como 1º contato
+        IGNORAR_SE_PARADO_HA_MIN: 20,     // não inicia ciclo se a sua última msg é mais antiga que isso
+        POLL_INTERVAL_MS: 10000,
+
+        MENSAGENS: [
+            'Olá! Ainda estamos aguardando seu retorno para dar continuidade ao atendimento. Podemos ajudar em algo mais?',
+            'Olá! Não recebemos sua resposta até o momento. Se precisar de ajuda, é só nos retornar por aqui.',
+            'Olá! Seguimos aguardando seu retorno para prosseguir com o chamado.',
+            'Olá! Como não tivemos retorno, este chamado será encerrado em breve. Caso precise, é só nos acionar novamente.'
+        ],
+
+        SCHEDULE: { ENABLED: true, WEEKDAY_START: 8, WEEKDAY_END: 18, SATURDAY_START: 8, SATURDAY_END: 12 }
+    };
+
+    // ===== Aviso de encerramento =====
+    const URL_TICKET = (t) => 'https://app.yungas.com.br/helpdesk/#/tickets/detail/' + t.id;
+    const tituloOriginal = document.title;
+    const DISMISS_KEY = 'yungas_followup_dismissed_v1';
+
+    const loadDismissed = () => { try { return new Set(JSON.parse(localStorage.getItem(DISMISS_KEY)) || []); } catch { return new Set(); } };
+    const saveDismissed = (set) => localStorage.setItem(DISMISS_KEY, JSON.stringify(Array.from(set)));
+
+    if ('Notification' in window && Notification.permission === 'default') {
+        Notification.requestPermission();
+    }
+
+    function bip() {
+        try {
+            const ctx = new (window.AudioContext || window.webkitAudioContext)();
+            const o = ctx.createOscillator();
+            o.frequency.value = 880;
+            o.connect(ctx.destination);
+            o.start();
+            setTimeout(() => { o.stop(); ctx.close(); }, 300);
+        } catch (e) {}
+    }
+
+    function avisarEncerrar(t) {
+        bip();
+        if ('Notification' in window && Notification.permission === 'granted') {
+            new Notification('Encerrar ticket', { body: t.ticket_id + ' – ' + CONFIG.MAX_MENSAGENS + ' mensagens sem retorno' });
+        }
+    }
+
+    function atualizarPainel(lista) {
+        const dispensados = loadDismissed();
+
+        // esquece dispensas de tickets que não estão mais na lista
+        const idsAtuais = new Set(lista.map(t => String(t.id)));
+        let mudou = false;
+        for (const id of Array.from(dispensados)) {
+            if (!idsAtuais.has(id)) { dispensados.delete(id); mudou = true; }
+        }
+        if (mudou) saveDismissed(dispensados);
+
+        const visiveis = lista.filter(t => !dispensados.has(String(t.id)));
+        let p = document.getElementById('fu-painel');
+
+        if (!visiveis.length) {
+            if (p) p.remove();
+            document.title = tituloOriginal;
+            return;
+        }
+        if (!p) {
+            p = document.createElement('div');
+            p.id = 'fu-painel';
+            p.style.cssText = 'position:fixed;top:70px;right:20px;z-index:99999;background:#dc2626;color:#fff;' +
+                'padding:10px 14px;border-radius:8px;font:13px sans-serif;box-shadow:0 4px 12px rgba(0,0,0,.3);max-width:320px';
+            document.body.appendChild(p);
+        }
+        p.textContent = '';
+
+        const topo = document.createElement('div');
+        topo.style.cssText = 'display:flex;justify-content:space-between;align-items:center;gap:12px;margin-bottom:6px';
+        const h = document.createElement('div');
+        h.style.cssText = 'font-weight:bold';
+        h.textContent = '🔴 Encerrar (' + visiveis.length + ')';
+        const x = document.createElement('button');
+        x.textContent = '✕';
+        x.title = 'Fechar aviso';
+        x.style.cssText = 'background:transparent;border:0;color:#fff;font-size:16px;cursor:pointer;line-height:1;padding:0 2px';
+        x.onclick = () => {
+            const d = loadDismissed();
+            visiveis.forEach(t => d.add(String(t.id)));
+            saveDismissed(d);
+            atualizarPainel(lista);
+        };
+        topo.append(h, x);
+        p.appendChild(topo);
+
+        for (const t of visiveis) {
+            const url = URL_TICKET(t);
+            const el = document.createElement(url ? 'a' : 'div');
+            if (url) { el.href = url; el.target = '_blank'; }
+            el.style.cssText = 'display:block;color:#fff;padding:2px 0;text-decoration:' + (url ? 'underline' : 'none');
+            el.title = t.subject || '';
+            el.textContent = '#' + t.ticket_id;
+            p.appendChild(el);
+        }
+        document.title = '🔴 (' + visiveis.length + ') Encerrar – ' + tituloOriginal;
+    }
+
+    function criarSeloModo() {
+        const b = document.createElement('div');
+        b.style.cssText = 'position:fixed;bottom:12px;left:12px;z-index:99999;padding:4px 10px;border-radius:12px;' +
+            'font:11px sans-serif;color:#fff;opacity:.85;background:' + (CONFIG.DRY_RUN ? '#d97706' : '#16a34a');
+        b.textContent = CONFIG.DRY_RUN ? 'Follow-up: TESTE (não envia)' : 'Follow-up: ATIVO';
+        document.body.appendChild(b);
+    }
+
+    // ===== Pausar follow-up em um ticket específico =====
+    const PAUSE_KEY = 'yungas_followup_paused_v1';
+    const loadPausados = () => { try { return new Set(JSON.parse(localStorage.getItem(PAUSE_KEY)) || []); } catch { return new Set(); } };
+    const savePausados = (set) => localStorage.setItem(PAUSE_KEY, JSON.stringify(Array.from(set).slice(-300)));
+
+    // ID do ticket aberto na tela (URL: .../helpdesk/#/tickets/detail/123456)
+    function ticketAbertoId() {
+        const m = window.location.href.match(/\/tickets\/detail\/(\d+)/);
+        return m ? m[1] : null;
+    }
+
+    function criarBotaoPausa() {
+        const btn = document.createElement('button');
+        btn.style.cssText = 'position:fixed;bottom:40px;left:12px;z-index:99999;padding:6px 12px;border:0;border-radius:6px;' +
+            'font:12px sans-serif;color:#fff;cursor:pointer;box-shadow:0 2px 8px rgba(0,0,0,.3)';
+
+        function atualizarBotaoPausa() {
+            const id = ticketAbertoId();
+            if (!id) { btn.style.display = 'none'; return; }
+            const pausado = loadPausados().has(id);
+            btn.style.display = 'block';
+            btn.style.background = pausado ? '#16a34a' : '#475569';
+            btn.textContent = pausado ? '▶ Retomar follow-up neste ticket' : '⏸ Pausar follow-up neste ticket';
+        }
+
+        btn.onclick = () => {
+            const id = ticketAbertoId();
+            if (!id) return;
+            const set = loadPausados();
+            if (set.has(id)) set.delete(id); else set.add(id);
+            savePausados(set);
+            atualizarBotaoPausa();
+        };
+
+        document.body.appendChild(btn);
+        window.addEventListener('hashchange', atualizarBotaoPausa);
+        setInterval(atualizarBotaoPausa, 1000);
+        atualizarBotaoPausa();
+    }
+
+    // ===== Etiquetas na lista de tickets =====
+    const COR_STATUS = {
+        'NOVO': '#2ecc71',            // verde
+        'EM ATENDIMENTO': '#f39c12',  // laranja
+        'INATIVIDADE': '#e74c3c',     // vermelho
+        'PAUSADO': '#7f8c8d'          // cinza
+    };
+    // Reconhece a etiqueta original e também as já pintadas por nós (ex.: "INATIVIDADE 2/4")
+    const REGEX_ETIQUETA = /^(TICKET|NOVO|EM ATENDIMENTO|ANDAMENTO|PAUSADO|INATIVIDADE(?: \d+\/\d+)?)(?:\s*·?\s*⏱ .+)?$/;
+    const REGEX_CODIGO = /\d{2}-\d{2}-\d{4}-[A-Z0-9]+/g;
+    let statusPorCodigo = new Map();
+
+    function buscarElementosTexto(raiz) {
+        let resultados = [];
+        raiz.querySelectorAll('*').forEach(el => {
+            if (el.shadowRoot) {
+                resultados = resultados.concat(buscarElementosTexto(el.shadowRoot));
+            }
+            if (el.childNodes.length === 1 && el.childNodes[0].nodeType === Node.TEXT_NODE) {
+                const txt = el.textContent.trim().toUpperCase();
+                if (REGEX_ETIQUETA.test(txt) && !el.closest('#fu-painel')) resultados.push(el);
+            }
+        });
+        return resultados;
+    }
+
+    // Sobe na árvore até achar um bloco que contenha EXATAMENTE um código de ticket
+    function encontrarCodigoNaLinha(el) {
+        let atual = el.parentElement;
+        for (let i = 0; i < 10 && atual; i++) {
+            const codigos = new Set((atual.textContent || '').toUpperCase().match(REGEX_CODIGO) || []);
+            if (codigos.size === 1) return Array.from(codigos)[0];
+            if (codigos.size > 1) return null; // subiu demais: já englobou mais de uma linha
+            atual = atual.parentElement;
+        }
+        return null;
+    }
+
+    // Formata uma duração em ms: "3h20" ou "45min"
+    function fmtDur(ms) {
+        const min = Math.floor(Math.abs(ms) / 60000);
+        const h = Math.floor(min / 60);
+        const m = min % 60;
+        return h > 0 ? h + 'h' + String(m).padStart(2, '0') : m + 'min';
+    }
+
+    // Prazo dentro da própria etiqueta: sufixo no texto + anel de destaque (amarelo = perto de vencer, preto = fora do prazo)
+    function sufixoPrazo(info) {
+        if (!CONFIG.PRAZO || !info.prazoEm) return { texto: '', anel: '' };
+        const restante = info.prazoEm - Date.now();
+        if (restante <= 0) {
+            return { texto: '\n⏱ FORA +' + fmtDur(restante), anel: '0 0 0 2px #ffffff, 0 0 0 4px #000000' };
+        }
+        if (restante <= CONFIG.PRAZO_ALERTA_MIN * 60000) {
+            return { texto: '\n⏱ ' + fmtDur(restante), anel: '0 0 0 2px #f1c40f' };
+        }
+        return { texto: '\n⏱ ' + fmtDur(restante), anel: '' };
+    }
+
+    // Deixa a etiqueta crescer até caber o texto inteiro (nome do status + contador de prazo)
+    function ajustarTamanho(pilula, el) {
+        const set = (node, prop, val) => node.style.setProperty(prop, val, 'important');
+        set(pilula, 'display', 'inline-block');
+        set(pilula, 'width', 'auto');
+        set(pilula, 'min-width', 'max-content');
+        set(pilula, 'max-width', 'none');
+        set(pilula, 'height', 'auto');
+        set(pilula, 'white-space', 'pre');
+        set(pilula, 'overflow', 'visible');
+        set(pilula, 'text-overflow', 'clip');
+        set(pilula, 'padding', '3px 10px');
+        set(pilula, 'line-height', '1.25');
+        set(pilula, 'text-align', 'center');
+        set(pilula, 'font-size', CONFIG.ETIQUETA_FONTE_PX + 'px');
+        set(pilula, 'font-weight', '700');
+        set(pilula, 'border-radius', '12px');
+        if (el !== pilula) {
+            set(el, 'width', 'auto');
+            set(el, 'max-width', 'none');
+            set(el, 'white-space', 'pre');
+            set(el, 'overflow', 'visible');
+            set(el, 'text-overflow', 'clip');
+        }
+    }
+
+    // Garante que a etiqueta não ultrapasse a coluna onde ela está (para não cobrir o ícone de status)
+    function encaixarNaCelula(pilula) {
+        const celula = pilula.closest('td, th, [role="cell"], [role="gridcell"]');
+        if (!celula) return;
+        let fonte = CONFIG.ETIQUETA_FONTE_PX;
+        pilula.style.setProperty('font-size', fonte + 'px', 'important');
+        for (let i = 0; i < 4 && fonte > 9; i++) {
+            const p = pilula.getBoundingClientRect();
+            const c = celula.getBoundingClientRect();
+            if (p.right <= c.right - 4) break;
+            fonte -= 1;
+            pilula.style.setProperty('font-size', fonte + 'px', 'important');
+        }
+    }
+
+    function aplicarNaTela() {
+        if (!CONFIG.ETIQUETAS || statusPorCodigo.size === 0) return;
+        if (window.location.href.includes('/detail/')) return;
+
+        for (const el of buscarElementosTexto(document)) {
+            const codigo = encontrarCodigoNaLinha(el);
+            if (!codigo) continue;
+            const info = statusPorCodigo.get(codigo);
+            if (!info) continue;
+
+            const pilula = el.parentElement && el.parentElement.children.length === 1 ? el.parentElement : el;
+            const prazo = sufixoPrazo(info);
+            const textoFinal = info.texto + prazo.texto;
+
+            // só escreve quando mudou (evita piscar e brigar com a página)
+            if (!(el.textContent === textoFinal && pilula.dataset.fuStatus === textoFinal)) {
+                el.textContent = textoFinal;
+                pilula.style.setProperty('background-color', COR_STATUS[info.status], 'important');
+                pilula.style.setProperty('color', '#ffffff', 'important');
+                ajustarTamanho(pilula, el);
+                encaixarNaCelula(pilula);
+                pilula.dataset.fuStatus = textoFinal;
+            }
+
+            // anel de destaque quando o prazo está perto de vencer ou já venceu
+            if ((pilula.dataset.fuAnel || '') !== prazo.anel) {
+                if (prazo.anel) pilula.style.setProperty('box-shadow', prazo.anel, 'important');
+                else pilula.style.removeProperty('box-shadow');
+                pilula.dataset.fuAnel = prazo.anel;
+            }
+        }
+    }
+
+    // Calcula o status de cada ticket a partir da lista + estado do follow-up + pausas
+    function calcularStatus(lista, state, pausados) {
+        const mapa = new Map();
+        for (const t of lista) {
+            const codigo = String(t.ticket_id || '').trim().toUpperCase();
+            if (!codigo) continue;
+            const id = String(t.id);
+            const s = state[id];
+
+            let info = { status: 'NOVO', texto: 'NOVO' };
+            if (pausados.has(id)) {
+                info = { status: 'PAUSADO', texto: 'PAUSADO' };
+            } else if (s && (s.done === true || s.count >= 1)) {
+                const n = s.done === true ? CONFIG.MAX_MENSAGENS : Math.min(s.count, CONFIG.MAX_MENSAGENS);
+                info = { status: 'INATIVIDADE', texto: 'INATIVIDADE ' + n + '/' + CONFIG.MAX_MENSAGENS };
+            } else if (jaTeveSegundaMsgNossa(t)) {
+                info = { status: 'EM ATENDIMENTO', texto: 'EM ATENDIMENTO' };
+            }
+            const criado = Date.parse(t.created_on);
+            info.prazoEm = Number.isNaN(criado) ? null : criado + CONFIG.PRAZO_HORAS * 3600000;
+            mapa.set(codigo, info);
+        }
+        return mapa;
+    }
+    // ==================================
+
+    const STATE_KEY = 'yungas_followup_state_v4';
+    let currentOperator = null;
+    let avisouSemOperador = false;
+    let rodando = false;
+
+    // Última mensagem foi do atendente => estamos aguardando o cliente
+    const aguardandoCliente = (t) => t.franchisor_last_replied === true;
+    // Muda a cada mensagem nova no ticket
+    const marcadorUltimaMsg = (t) => t.last_msg_on || t.last_msg_sended_at || null;
+
+    // Já houve uma mensagem nossa depois do primeiro contato?
+    function jaTeveSegundaMsgNossa(t) {
+        if (!t.first_replied_at) return false;
+        const primeira = Date.parse(t.first_replied_at);
+        const ultima = Date.parse(marcadorUltimaMsg(t));
+        if (Number.isNaN(primeira) || Number.isNaN(ultima)) return false;
+        return (ultima - primeira) / 1000 > CONFIG.MARGEM_PRIMEIRO_CONTATO_SEG;
+    }
+
+    // Log de diagnóstico: só escreve quando o motivo muda, para não poluir o Console
+    const ultimoMotivo = new Map();
+    function motivo(t, txt) {
+        if (!CONFIG.DEBUG) return;
+        const id = String(t.id);
+        if (ultimoMotivo.get(id) === txt) return;
+        ultimoMotivo.set(id, txt);
+        console.log('[Follow-up] ' + t.ticket_id + ': ' + txt);
+    }
+
+    function dentroDoHorario() {
+        if (!CONFIG.SCHEDULE.ENABLED) return true;
+        const now = new Date(new Date().toLocaleString('en-US', { timeZone: 'America/Sao_Paulo' }));
+        const d = now.getDay(), h = now.getHours(), S = CONFIG.SCHEDULE;
+        if (d === 0) return false;
+        if (d === 6) return h >= S.SATURDAY_START && h < S.SATURDAY_END;
+        return h >= S.WEEKDAY_START && h < S.WEEKDAY_END;
+    }
+
+    // Sem ID de reserva: se não conseguir identificar quem está logado, não faz nada
+    async function getOperator() {
+        if (currentOperator) return currentOperator;
+        try {
+            const r = await fetch('/api/v2/users/me', { credentials: 'include' });
+            if (r.ok) {
+                const d = await r.json();
+                if (d && d.id) {
+                    currentOperator = { id: Number(d.id), name: d.name || 'Operador' };
+                    console.warn('[Follow-up] Ativo para ' + currentOperator.name + ' (#' + currentOperator.id + ') | DRY_RUN=' + CONFIG.DRY_RUN);
+                    return currentOperator;
+                }
+            }
+        } catch (e) {}
+        return null;
+    }
+
+    const loadState = () => { try { return JSON.parse(localStorage.getItem(STATE_KEY)) || {}; } catch { return {}; } };
+    const saveState = (s) => localStorage.setItem(STATE_KEY, JSON.stringify(s));
+
+    async function buscarLista(opId) {
+        const url = '/api/v2/ticket/list/?status=open&assignees=' + opId +
+            '&mentioned=false&include_fields=markers&ordering=desc_last_message&page=1&usersPage=1';
+        try {
+            const r = await fetch(url, { headers: { Accept: 'application/json' }, credentials: 'include' });
+            if (!r.ok) return null;
+            const j = await r.json();
+            return Array.isArray(j.data) ? j.data : [];
+        } catch (e) { return null; }
+    }
+
+    async function enviar(ticketId, texto) {
+        if (CONFIG.DRY_RUN) {
+            console.log('[Follow-up] (DRY_RUN) enviaria no #' + ticketId + ':', texto);
+            return true;
+        }
+        const fd = new FormData();
+        fd.append('ticketId', String(ticketId));
+        fd.append('msgText', '<p>' + texto + '</p>');
+        try {
+            const r = await fetch('/helpdesk/new-msg', { method: 'POST', body: fd, credentials: 'include' });
+            return r.ok;
+        } catch (e) { return false; }
+    }
+
+    // Lógica do follow-up. Altera o "state" e devolve os tickets que devem ser encerrados.
+    async function processarFollowup(lista, op, state, pausados) {
+        const abertos = new Set(lista.map(t => String(t.id)));
+        const agora = Date.now();
+        const paraEncerrar = [];
+
+        // limpa estado de tickets que fecharam / saíram da lista
+        for (const id of Object.keys(state)) if (!abertos.has(id)) delete state[id];
+
+        for (const t of lista) {
+            const id = String(t.id);
+            if (t.solved) continue;
+            if (t.first_replied_at === null) { motivo(t, 'ainda sem primeiro contato'); continue; }
+            if (Number(t.assignee_id) !== op.id) continue;
+
+            // Ticket pausado por você: o script não faz nada nele
+            if (pausados.has(id)) {
+                delete state[id];
+                motivo(t, 'follow-up pausado por você neste ticket');
+                continue;
+            }
+
+            const marc = marcadorUltimaMsg(t);
+
+            // Cliente falou por último: aguardando você. Zera qualquer contagem.
+            if (!aguardandoCliente(t)) {
+                delete state[id];
+                motivo(t, 'cliente falou por último: aguardando você responder');
+                continue;
+            }
+
+            // Só houve o primeiro contato: ainda não conta
+            if (!jaTeveSegundaMsgNossa(t)) {
+                delete state[id];
+                motivo(t, 'só houve o primeiro contato: ainda não conta');
+                continue;
+            }
+
+            // A partir daqui: você já mandou a 2ª mensagem (ou mais) e o cliente não respondeu
+            let s = state[id];
+            if (!s) {
+                const idadeMin = (agora - Date.parse(marc)) / 60000;
+                if (Number.isNaN(idadeMin) || idadeMin > CONFIG.IGNORAR_SE_PARADO_HA_MIN) {
+                    motivo(t, 'sua última mensagem é antiga (' + Math.round(idadeMin) + ' min): ignorado');
+                    continue;
+                }
+                state[id] = s = { startAt: Date.parse(marc), lastSentAt: null, marc, count: 0, done: false, expectMarcChange: false };
+                motivo(t, 'ciclo iniciado: primeira mensagem de inatividade em ' + CONFIG.INTERVALO_MIN + ' min');
+            } else if (s.marc !== marc) {
+                if (s.expectMarcChange) {
+                    // foi a nossa própria mensagem automática
+                    s.marc = marc;
+                    s.expectMarcChange = false;
+                } else {
+                    // você respondeu de novo à mão: reinicia a contagem a partir da sua mensagem
+                    Object.assign(s, { count: 0, startAt: Date.parse(marc), lastSentAt: null, marc, done: false, expectMarcChange: false });
+                    motivo(t, 'você enviou nova mensagem: contagem reiniciada');
+                }
+            }
+
+            if (s.done) { paraEncerrar.push(t); continue; }
+            if (window.location.href.includes(id) || (t.ticket_id && window.location.href.includes(t.ticket_id))) {
+                motivo(t, 'você está com o ticket aberto: não envia agora');
+                continue;
+            }
+
+            const referencia = s.lastSentAt || s.startAt;
+            if ((agora - referencia) / 60000 < CONFIG.INTERVALO_MIN) continue;
+
+            if (s.count >= CONFIG.MAX_MENSAGENS) {
+                s.done = true;
+                paraEncerrar.push(t);
+                avisarEncerrar(t);
+                continue;
+            }
+
+            const ok = await enviar(id, CONFIG.MENSAGENS[s.count]);
+            if (ok) {
+                s.count++;
+                s.lastSentAt = Date.now();
+                s.expectMarcChange = !CONFIG.DRY_RUN; // nossa msg vai alterar last_msg_on
+                console.log('[Follow-up] ✅ ' + t.ticket_id + ' mensagem ' + s.count + '/' + CONFIG.MAX_MENSAGENS);
+            }
+        }
+        return paraEncerrar;
+    }
+
+    // Ciclo principal: uma única busca alimenta o follow-up e as etiquetas
+    async function ciclo() {
+        if (rodando) return;
+        rodando = true;
+        try {
+            const op = await getOperator();
+            if (!op) {
+                if (!avisouSemOperador) {
+                    console.warn('[Follow-up] Não foi possível identificar o operador logado: nada será enviado até conseguir.');
+                    avisouSemOperador = true;
+                }
+                return;
+            }
+            avisouSemOperador = false;
+
+            const lista = await buscarLista(op.id);
+            if (!lista) return;
+
+            const state = loadState();
+            const pausados = loadPausados();
+
+            if (dentroDoHorario()) {
+                const paraEncerrar = await processarFollowup(lista, op, state, pausados);
+                atualizarPainel(paraEncerrar);
+                saveState(state);
+            }
+
+            if (CONFIG.ETIQUETAS) {
+                statusPorCodigo = calcularStatus(lista, state, pausados);
+                aplicarNaTela();
+            }
+        } finally {
+            rodando = false;
+        }
+    }
+
+    criarSeloModo();
+    criarBotaoPausa();
+    setInterval(ciclo, CONFIG.POLL_INTERVAL_MS);
+    setInterval(aplicarNaTela, CONFIG.ETIQUETAS_REPINTAR_MS);
+    setTimeout(ciclo, 1500);
+})();
